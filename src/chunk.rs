@@ -15,6 +15,7 @@ pub struct Chunk {
     pub end: usize,
 }
 
+#[derive(Clone)]
 pub struct ChunkComp {
     pub idx: usize,
     pub frames: usize,

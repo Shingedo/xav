@@ -1,10 +1,11 @@
 use std::collections::HashSet;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::thread;
+use std::thread::JoinHandle;
+use std::{fs, thread};
 
 use crossbeam_channel::{Receiver, Sender, bounded};
 
@@ -13,7 +14,10 @@ use crate::ffms::{
     VidIdx, VidInf, calc_8bit_size, calc_10bit_size, calc_packed_size, conv_to_10bit,
     destroy_vid_src, extr_8bit, extr_10bit, pack_10bit, thr_vid_src, unpack_10bit,
 };
-use crate::progs::ProgsTrack;
+use crate::progs::{
+    ChunkProgress, SyncProgressState, WorkerEncodePhase, WorkerEncodeProgress,
+    WorkerOperationProgress, WorkerProgress,
+};
 
 #[cfg(feature = "vship")]
 pub static TQ_SCORES: std::sync::OnceLock<std::sync::Mutex<Vec<f64>>> = std::sync::OnceLock::new();
@@ -444,9 +448,16 @@ struct ProcConfig<'a> {
 fn proc_chunk(
     data: &ChunkData,
     config: &ProcConfig,
-    prog: Option<&ProgsTrack>,
+    prog: Option<&WorkerProgress>,
     conversion_buf: &mut Option<Vec<u8>>,
 ) -> (usize, Option<ChunkComp>) {
+    if let Some(p) = &prog {
+        let mut progress = p.lock();
+        progress.worker_as_mut().map(|wp| {
+            wp.operation_progress = WorkerOperationProgress::Encode(WorkerEncodeProgress::new())
+        });
+    }
+
     let output = config.work_dir.join("encode").join(format!("{:04}.ivf", data.idx));
     let enc_cfg = EncConfig {
         inf: config.inf,
@@ -458,12 +469,8 @@ fn proc_chunk(
     let mut cmd = make_enc_cmd(&enc_cfg, config.quiet, data.width, data.height);
     let mut child = cmd.spawn().unwrap_or_else(|_| std::process::exit(1));
 
-    if !config.quiet
-        && let Some(stderr) = child.stderr.take()
-        && let Some(p) = prog
-    {
-        p.watch_enc(stderr, data.idx, true, None);
-    }
+    let watch_handle =
+        prog.as_ref().and_then(|p| child.stderr.take().map(|stderr| watch_enc(p, stderr)));
 
     let frame_count = data.frame_count;
     let written = write_frames(
@@ -480,11 +487,18 @@ fn proc_chunk(
         std::process::exit(1);
     }
 
+    watch_handle.map(|handle| handle.join().unwrap_or_else(|_| std::process::exit(1)));
+
     let completion = std::fs::metadata(&output).ok().map(|metadata| ChunkComp {
         idx: data.idx,
         frames: frame_count,
         size: metadata.len(),
     });
+
+    if let Some(p) = &prog {
+        let mut progress = p.lock();
+        progress.worker_as_mut().map(|wp| wp.reset_operation());
+    }
 
     (written, completion)
 }
@@ -500,14 +514,28 @@ fn run_worker(
     params: &str,
     ctx: &WorkerCtx,
     stats: Option<&Arc<WorkerStats>>,
-    prog: Option<&Arc<ProgsTrack>>,
+    prog: Option<&WorkerProgress>,
     work_dir: &Path,
 ) {
     let mut current_inf = inf.clone();
     let mut conversion_buf = Some(vec![0u8; calc_10bit_size(&current_inf)]);
     let mut first_chunk = true;
 
+    let set_progress_wait_for_chunk = || {
+        if let Some(progress) = &prog {
+            let mut guard = progress.lock();
+            guard.worker_as_mut().map(|wp| wp.chunk = None);
+        }
+    };
+
+    set_progress_wait_for_chunk();
+
     while let Ok(data) = rx.recv() {
+        if let Some(progress) = &prog {
+            let mut guard = progress.lock();
+            guard.worker_as_mut().map(|wp| wp.chunk = Some(ChunkProgress::new(data.idx)));
+        }
+
         if first_chunk || (data.width != current_inf.width || data.height != current_inf.height) {
             current_inf.width = data.width;
             current_inf.height = data.height;
@@ -522,17 +550,25 @@ fn run_worker(
             work_dir,
             grain_table: ctx.grain_table,
         };
-        let (written, completion) =
-            proc_chunk(&data, &config, prog.map(AsRef::as_ref), &mut conversion_buf);
+        let (written, completion) = proc_chunk(&data, &config, prog, &mut conversion_buf);
 
         if let Some(s) = stats {
             s.completed.fetch_add(1, Ordering::Relaxed);
             s.frames_done.fetch_add(written, Ordering::Relaxed);
 
-            if let Some(comp) = completion {
-                s.add_completion(comp, work_dir);
+            if let Some(comp) = &completion {
+                s.add_completion(comp.clone(), work_dir);
             }
         }
+
+        if let Some(p) = &prog
+            && let Some(chunk) = completion
+        {
+            let mut progress = p.lock();
+            progress.total_as_mut().map(|tp| tp.add_finished_chunk(chunk.clone()));
+        }
+
+        set_progress_wait_for_chunk();
     }
 }
 
@@ -566,6 +602,7 @@ pub fn encode_all(
     idx: &Arc<VidIdx>,
     work_dir: &Path,
     grain_table: Option<&PathBuf>,
+    prog: Option<&SyncProgressState>,
 ) {
     let resume_data = if args.resume {
         get_resume(work_dir).unwrap_or(ResumeInf { chnks_done: Vec::new() })
@@ -577,7 +614,7 @@ pub fn encode_all(
     {
         let is_tq = args.target_quality.is_some() && args.qp_range.is_some();
         if is_tq {
-            encode_tq(chunks, inf, args, idx, work_dir, grain_table);
+            encode_tq(chunks, inf, args, idx, work_dir, grain_table, prog);
             return;
         }
     }
@@ -590,19 +627,6 @@ pub fn encode_all(
         None
     } else {
         Some(Arc::new(WorkerStats::new(completed_count, completed_frames, resume_data)))
-    };
-
-    let prog = if args.quiet {
-        None
-    } else {
-        Some(Arc::new(ProgsTrack::new(
-            chunks,
-            inf,
-            args.worker,
-            completed_frames,
-            Arc::clone(&stats.as_ref().unwrap().completed),
-            Arc::clone(&stats.as_ref().unwrap().completions),
-        )))
     };
 
     let buffer_size = 0;
@@ -620,18 +644,26 @@ pub fn encode_all(
 
     let mut workers = Vec::new();
     let quiet = args.quiet;
-    for _ in 0..args.worker {
+    for id in 0..args.worker {
         let rx = Arc::clone(&rx);
         let inf = inf.clone();
         let params = args.params.clone();
         let stats = stats.clone();
-        let prog = prog.clone();
+        let worker_progress = prog.clone().and_then(|p| p.get_worker_accessor(id));
         let grain = grain_table.cloned();
         let work_dir = work_dir.to_path_buf();
 
         let handle = thread::spawn(move || {
             let ctx = WorkerCtx { quiet, grain_table: grain.as_deref() };
-            run_worker(&rx, &inf, &params, &ctx, stats.as_ref(), prog.as_ref(), &work_dir);
+            run_worker(
+                &rx,
+                &inf,
+                &params,
+                &ctx,
+                stats.as_ref(),
+                worker_progress.as_ref(),
+                &work_dir,
+            );
         });
         workers.push(handle);
     }
@@ -641,15 +673,11 @@ pub fn encode_all(
     for handle in workers {
         handle.join().unwrap();
     }
-
-    if let Some(ref p) = prog {
-        p.final_update();
-    }
 }
 
 #[cfg(feature = "vship")]
 pub struct ProbeConfig<'a> {
-    pub yuv_frames: &'a [u8],
+    pub yuv_frames: Arc<Vec<u8>>,
     pub frame_count: usize,
     pub inf: &'a VidInf,
     pub params: &'a str,
@@ -662,7 +690,13 @@ pub struct ProbeConfig<'a> {
 }
 
 #[cfg(feature = "vship")]
-pub fn encode_single_probe(config: &ProbeConfig, prog: Option<&Arc<ProgsTrack>>) {
+pub fn encode_single_probe(config: &ProbeConfig, prog: Option<WorkerProgress>) {
+    if let Some(p) = &prog {
+        p.lock().worker_as_mut().map(|wp| {
+            wp.operation_progress = WorkerOperationProgress::Encode(WorkerEncodeProgress::new())
+        });
+    }
+
     let output = config.work_dir.join("split").join(config.probe_name);
     let enc_cfg = EncConfig {
         inf: config.inf,
@@ -670,15 +704,13 @@ pub fn encode_single_probe(config: &ProbeConfig, prog: Option<&Arc<ProgsTrack>>)
         crf: config.crf,
         output: &output,
         grain_table: config.grain_table,
+        num_frames: config.frame_count,
     };
     let mut cmd = make_enc_cmd(&enc_cfg, false, config.inf.width, config.inf.height);
     let mut child = cmd.spawn().unwrap_or_else(|_| std::process::exit(1));
 
-    if let Some(p) = prog
-        && let Some(stderr) = child.stderr.take()
-    {
-        p.watch_enc(stderr, config.idx, false, config.crf_score);
-    }
+    let watch_handle =
+        prog.as_ref().and_then(|p| child.stderr.take().map(|stderr| watch_enc(p, stderr)));
 
     let mut buf = Some(vec![0u8; calc_10bit_size(config.inf)]);
     let frame_size = config.yuv_frames.len() / config.frame_count;
@@ -690,7 +722,21 @@ pub fn encode_single_probe(config: &ProbeConfig, prog: Option<&Arc<ProgsTrack>>)
         config.inf,
         &mut buf,
     );
-    child.wait().unwrap();
+
+    let failed = match child.wait() {
+        Ok(status) => !status.success(),
+        Err(_) => true,
+    };
+
+    watch_handle.map(|handle| handle.join().unwrap_or_else(|_| std::process::exit(1)));
+
+    if failed {
+        let _ = fs::remove_file(output);
+    }
+
+    if let Some(p) = &prog {
+        p.lock().worker_as_mut().map(|wp| wp.reset_operation());
+    }
 }
 
 #[cfg(feature = "vship")]
@@ -724,7 +770,7 @@ struct TQChunkConfig<'a> {
     tq: &'a str,
     qp: &'a str,
     work_dir: &'a Path,
-    prog: Option<&'a Arc<ProgsTrack>>,
+    prog: Option<WorkerProgress>,
     probe_info: &'a crate::tq::ProbeInfoMap,
     stats: Option<&'a Arc<WorkerStats>>,
     grain_table: Option<&'a Path>,
@@ -749,7 +795,7 @@ fn process_tq_chunk(
         inf: config.inf,
         params: config.params,
         work_dir: config.work_dir,
-        prog: config.prog,
+        prog: config.prog.clone(),
         vship,
         grain_table: config.grain_table,
         use_cvvdp: config.use_cvvdp,
@@ -770,14 +816,67 @@ fn process_tq_chunk(
         let dst = config.work_dir.join("encode").join(format!("{:04}.ivf", data.idx));
         std::fs::copy(&src, &dst).unwrap();
 
+        let meta = std::fs::metadata(&dst).unwrap();
+        let comp = ChunkComp { idx: data.idx, frames: data.frame_count, size: meta.len() };
+
         if let Some(s) = config.stats {
-            let meta = std::fs::metadata(&dst).unwrap();
-            let comp = ChunkComp { idx: data.idx, frames: data.frame_count, size: meta.len() };
             s.frames_done.fetch_add(data.frames.len(), Ordering::Relaxed);
             s.completed.fetch_add(1, Ordering::Relaxed);
-            s.add_completion(comp, config.work_dir);
+            s.add_completion(comp.clone(), config.work_dir);
+        }
+
+        if let Some(p) = &ctx.prog {
+            p.lock().total_as_mut().map(|tp| tp.add_finished_chunk(comp));
         }
     }
+}
+
+pub fn watch_enc(
+    progress_state: &WorkerProgress,
+    stderr: impl std::io::Read + Send + 'static,
+) -> JoinHandle<()> {
+    let progress_state = progress_state.clone();
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        let mut buffer = Vec::new();
+
+        loop {
+            buffer.clear();
+            let read = reader.read_until(b'\r', &mut buffer);
+            if read.is_err() || read.unwrap() == 0 {
+                break;
+            }
+
+            let line = match std::str::from_utf8(&buffer) {
+                Ok(s) => s.strip_prefix('\n').unwrap_or(s).trim_end_matches('\r'),
+                Err(_) => continue,
+            };
+
+            if line.contains("error") || line.contains("Error") {
+                progress_state
+                    .lock()
+                    .worker_as_mut()
+                    .map(|wp| wp.set_message(format!("\x1b[?1049l{line}")));
+
+                continue;
+            }
+
+            if !line.contains("Encoding:") || line.contains("SUMMARY") {
+                continue;
+            }
+
+            let cleaned = line.strip_prefix("Encoding: ").unwrap_or(line);
+
+            progress_state.lock().worker_as_mut().map(|wp| {
+                if let WorkerOperationProgress::Encode(encode_progress) = &mut wp.operation_progress
+                {
+                    encode_progress.update();
+                    encode_progress.phase = WorkerEncodePhase::Encoding;
+                }
+                wp.set_message(cleaned);
+            });
+        }
+    })
 }
 
 #[cfg(feature = "vship")]
@@ -788,6 +887,7 @@ fn encode_tq(
     idx: &Arc<VidIdx>,
     work_dir: &Path,
     grain_table: Option<&PathBuf>,
+    prog: Option<&SyncProgressState>,
 ) {
     let resume_data = if args.resume {
         get_resume(work_dir).unwrap_or(ResumeInf { chnks_done: Vec::new() })
@@ -804,17 +904,6 @@ fn encode_tq(
     } else {
         Some(Arc::new(WorkerStats::new(completed_count, completed_frames, resume_data)))
     };
-
-    let prog = stats.as_ref().map(|s| {
-        Arc::new(ProgsTrack::new(
-            chunks,
-            inf,
-            args.worker,
-            completed_frames,
-            Arc::clone(&s.completed),
-            Arc::clone(&s.completions),
-        ))
-    });
 
     let probe_info = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let logger = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -837,7 +926,7 @@ fn encode_tq(
     crate::vship::init_device().unwrap();
 
     let mut workers = Vec::new();
-    for _ in 0..args.worker {
+    for worker_id in 0..args.worker {
         let probe_info = Arc::clone(&probe_info);
         let logger = Arc::clone(&logger);
         let rx = Arc::clone(&rx);
@@ -852,6 +941,7 @@ fn encode_tq(
         let wd = work_dir.to_path_buf();
         let grain = grain_table.cloned();
         let metric_mode = args.metric_mode.clone();
+        let worker_progress = prog.and_then(|p| p.get_worker_accessor(worker_id));
 
         let use_cvvdp = {
             let tq_parts: Vec<f64> = tq.split('-').filter_map(|s| s.parse().ok()).collect();
@@ -870,7 +960,22 @@ fn encode_tq(
             let mut vship = None;
             let mut working_inf = inf.clone();
 
+            let set_progress_wait_for_chunk = || {
+                if let Some(progress) = &worker_progress {
+                    progress.lock().worker_as_mut().map(|wp| wp.chunk = None);
+                }
+            };
+
+            set_progress_wait_for_chunk();
+
             while let Ok(data) = rx.recv() {
+                if let Some(progress) = &worker_progress {
+                    progress
+                        .lock()
+                        .worker_as_mut()
+                        .map(|wp| wp.chunk = Some(ChunkProgress::new(data.idx)));
+                }
+
                 if !init {
                     working_inf.width = data.width;
                     working_inf.height = data.height;
@@ -887,7 +992,7 @@ fn encode_tq(
                     tq: &tq,
                     qp: &qp,
                     work_dir: &wd,
-                    prog: prog.as_ref(),
+                    prog: worker_progress.clone(),
                     probe_info: &probe_info,
                     stats: stats.as_ref(),
                     grain_table: grain.as_deref(),
@@ -897,6 +1002,8 @@ fn encode_tq(
                 };
 
                 process_tq_chunk(&data, &config, vship.as_ref().unwrap(), Some(&logger), &lp, &wd);
+
+                set_progress_wait_for_chunk();
             }
         }));
     }
@@ -904,9 +1011,6 @@ fn encode_tq(
     dec.join().unwrap();
     for w in workers {
         w.join().unwrap();
-    }
-    if let Some(p) = prog {
-        p.final_update();
     }
 
     write_tq_log(&args.input, work_dir);

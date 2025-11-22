@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::sync::Arc;
+use std::thread;
 
 use crate::chunk::Chunk;
 use crate::ffms::VidInf;
@@ -59,7 +60,7 @@ pub struct QualityContext<'a> {
     pub inf: &'a VidInf,
     pub params: &'a str,
     pub work_dir: &'a Path,
-    pub prog: Option<&'a Arc<crate::progs::ProgsTrack>>,
+    pub prog: Option<WorkerProgress>,
     pub vship: &'a crate::vship::VshipProcessor,
     pub grain_table: Option<&'a Path>,
     pub use_cvvdp: bool,
@@ -101,11 +102,17 @@ fn measure_quality(
     last_score: Option<f64>,
     metric_mode: &str,
 ) -> (f64, Vec<f64>) {
+    if let Some(p) = &ctx.prog {
+        p.lock().worker_as_mut().map(|wp| {
+            wp.operation_progress = MetricCalc(WorkerMetricProgress::new(ctx.frame_count as u32))
+        });
+    }
+
     if ctx.use_cvvdp {
         ctx.vship.reset_cvvdp().unwrap();
     }
 
-    let idx = crate::ffms::VidIdx::new(probe_path, true).unwrap();
+    let idx = crate::ffms::VidIdx::new(probe_path, None).unwrap();
     let threads =
         std::thread::available_parallelism().map_or(8, |n| n.get().try_into().unwrap_or(8));
     let output_source = crate::ffms::thr_vid_src(&idx, threads).unwrap();
@@ -180,14 +187,27 @@ fn measure_quality(
         };
         scores.push(score);
 
-        if let Some(p) = ctx.prog {
-            let elapsed = start.elapsed().as_secs_f32().max(0.001);
-            let fps = (frame_idx + 1) as f32 / elapsed;
-            p.show_metric(ctx.chunk.idx, frame_idx + 1, tot, fps, crf, last_score);
+        // Only try_lock here to not delay processing if a contention with other accesses happen
+        if let Some(p) = &ctx.prog
+            && let Some(mut progress) = p.try_lock().ok()
+        {
+            progress.worker_as_mut().map(|wp| {
+                if let MetricCalc(metric_progress) = &mut wp.operation_progress {
+                    metric_progress.update((frame_idx + 1) as u32);
+                }
+            });
         }
     }
 
     crate::ffms::destroy_vid_src(output_source);
+    // make one final update even if it blocks for a short time
+    if let Some(p) = &ctx.prog {
+        p.lock().worker_as_mut().map(|wp| {
+            if let MetricCalc(metric_progress) = &mut wp.operation_progress {
+                metric_progress.update(ctx.frame_count as u32);
+            }
+        });
+    }
 
     let result = if ctx.use_cvvdp {
         scores.last().copied().unwrap_or(0.0)
@@ -206,6 +226,11 @@ fn measure_quality(
     } else {
         scores.iter().sum::<f64>() / scores.len() as f64
     };
+
+    if let Some(p) = &ctx.prog {
+        p.lock().worker_as_mut().map(|wp| wp.reset_operation());
+    }
+
     (result, scores)
 }
 
@@ -264,7 +289,16 @@ pub fn find_target_quality(
             interpolate_crf(&probes, config.target, round)
                 .unwrap_or_else(|| binary_search(search_min, search_max))
         }
-        .clamp(search_min, search_max);
+        .clamp(search_min, search_max)
+        .copysign(0.0);
+
+        if let Some(p) = &ctx.prog {
+            p.lock().worker_as_mut().map(|wp| {
+                if let Some(chunk) = &mut wp.chunk {
+                    chunk.last_crf = Some(crf as f32);
+                }
+            });
+        }
 
         let last_score_val = probes.last().map(|p| p.score);
         let probe_name = encode_probe(ctx, crf, last_score_val);
@@ -272,6 +306,14 @@ pub fn find_target_quality(
 
         let (score, frame_scores) =
             measure_quality(ctx, &probe_path, crf as f32, last_score_val, metric_mode);
+
+        if let Some(p) = &ctx.prog {
+            p.lock().worker_as_mut().map(|wp| {
+                if let Some(chunk) = &mut wp.chunk {
+                    chunk.last_metric = Some(score as f32);
+                }
+            });
+        }
 
         {
             let mut info = probe_info.lock().unwrap();

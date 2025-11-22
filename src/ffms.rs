@@ -2,6 +2,8 @@ use std::ffi::CString;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::progs::SyncProgressState;
+
 #[repr(C)]
 pub struct FFMS_ErrorInfo {
     error_type: i32,
@@ -139,16 +141,20 @@ pub struct VidIdx {
 
 extern "C" fn idx_progs(current: i64, tot: i64, ic_private: *mut libc::c_void) -> i32 {
     unsafe {
-        let progs = &mut *ic_private.cast::<crate::progs::ProgsBar>();
+        let progs = &mut *ic_private.cast::<crate::progs::SyncProgressState>();
         if current >= 0 && tot > 0 {
-            progs.up_idx(current as usize, tot as usize);
+            let mut guard = progs.write();
+            guard.phase.indexing_mut().map(|indexing| indexing.update(current, tot));
         }
     }
     0
 }
 
 impl VidIdx {
-    pub fn new(path: &Path, quiet: bool) -> Result<Arc<Self>, Box<dyn std::error::Error>> {
+    pub fn new(
+        path: &Path,
+        prog: Option<&SyncProgressState>,
+    ) -> Result<Arc<Self>, Box<dyn std::error::Error>> {
         unsafe {
             FFMS_Init(0, 0);
 
@@ -177,16 +183,15 @@ impl VidIdx {
                     return Err("Failed to create idxer".into());
                 }
 
-                let mut progs = crate::progs::ProgsBar::new(quiet);
-                FFMS_SetProgressCallback(
-                    idxer,
-                    idx_progs,
-                    std::ptr::addr_of_mut!(progs).cast::<libc::c_void>(),
-                );
+                if let Some(progress) = prog {
+                    FFMS_SetProgressCallback(
+                        idxer,
+                        idx_progs,
+                        progress as *const _ as *mut libc::c_void,
+                    );
+                }
 
                 let idx = FFMS_DoIndexing2(idxer, 0, std::ptr::addr_of_mut!(err));
-
-                progs.finish();
 
                 if idx.is_null() {
                     return Err("Failed to idx file".into());

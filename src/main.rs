@@ -4,12 +4,17 @@ use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use crate::ffms::VidInf;
+use crate::output::OutputThread;
+use crate::progs::{ChunkMetadata, FileMetadata, SyncProgressState};
+
 mod audio;
 mod chunk;
 mod ffms;
 #[cfg(feature = "vship")]
 mod interp;
 mod noise;
+mod output;
 mod progs;
 mod scd;
 mod svt;
@@ -334,20 +339,28 @@ fn parse_quoted_args(cmd_line: &str) -> Vec<String> {
     args
 }
 
-fn ensure_scene_file(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
+fn ensure_scene_file(
+    args: &Args,
+    inf: &VidInf,
+    prog: Option<&SyncProgressState>,
+) -> Result<(), Box<dyn std::error::Error>> {
     if !args.scene_file.exists() {
-        scd::fd_scenes(&args.input, &args.scene_file, args.quiet)?;
+        scd::fd_scenes(&args.input, inf, &args.scene_file, prog)?;
     }
     Ok(())
 }
 
 fn main_with_args(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
+    let progress_state = SyncProgressState::new();
+
+    let mut output_thread: Option<OutputThread> = None;
+
     if !args.quiet {
         print!("\x1b[?1049h\x1b[H\x1b[?25l");
         std::io::stdout().flush().unwrap();
-    }
 
-    ensure_scene_file(args)?;
+        output_thread = Some(OutputThread::new(progress_state.clone(), 10));
+    }
 
     if !args.quiet {
         println!();
@@ -369,8 +382,19 @@ fn main_with_args(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         save_args(&work_dir)?;
     }
 
-    let idx = ffms::VidIdx::new(&args.input, args.quiet)?;
+    let idx = ffms::VidIdx::new(&args.input, Some(&progress_state))?;
     let inf = ffms::get_vidinf(&idx)?;
+
+    {
+        progress_state.write().phase.start_scene_detection(FileMetadata {
+            tot_frames: inf.frames as u32,
+            init_frames: 0,
+            fps_num: inf.fps_num,
+            fps_den: inf.fps_den,
+        });
+    }
+
+    ensure_scene_file(args, &inf, Some(&progress_state))?;
 
     let mut args = args.clone();
     if let Some(ref s) = args.crop_str {
@@ -415,12 +439,32 @@ fn main_with_args(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
 
     let chunks = chunk::chunkify(&scenes);
 
+    {
+        progress_state
+            .write()
+            .phase
+            .start_encoding(ChunkMetadata { tot_chunks: chunks.len() as u32 }, args.worker);
+    }
+
     let enc_start = std::time::Instant::now();
-    svt::encode_all(&chunks, &inf, &args, &idx, &work_dir, grain_table.as_ref());
+    svt::encode_all(
+        &chunks,
+        &inf,
+        &args,
+        &idx,
+        &work_dir,
+        grain_table.as_ref(),
+        Some(&progress_state),
+    );
     let enc_time = enc_start.elapsed();
 
     let video_mkv = work_dir.join("encode").join("video.mkv");
     chunk::merge_out(&work_dir.join("encode"), &video_mkv, &inf)?;
+
+    if let Some(output_thread) = output_thread.as_mut() {
+        output_thread.stop();
+        output_thread.join().unwrap();
+    }
 
     print!("\x1b[?25h\x1b[?1049l");
     std::io::stdout().flush().unwrap();
